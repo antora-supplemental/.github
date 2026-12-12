@@ -1,0 +1,99 @@
+# Reusable: after an extension, theme or compose pack publishes a release (or moves a rolling tag),
+# poke every consumer docs hub so it rebuilds and redeploys.
+# Call it from the producer's release workflow, AFTER the rolling tags / release assets exist:
+#
+#   notify-hubs:
+#     needs: release
+#     uses: antora-supplemental/.github/.github/workflows/docs-hub-extension-dispatch.yml@main
+#     with:
+#       release: ${{ github.ref_name }}
+#     secrets:
+#       DOCS_DISPATCH_TOKEN: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+#
+# The hubs listen for repository_dispatch type extension-updated. On that event they run
+# pnpm update @antora-supplemental/facto-stack --lockfile-only before the frozen install,
+# so the lock follows the rolling tag. client_payload.ref is the HUB checkout ref (main).
+#
+# DOCS_DISPATCH_TOKEN must be able to send repository_dispatch (Contents: write) to every hub below,
+# which span several orgs. A fine-grained PAT has one resource owner, so use a classic PAT or one
+# GitHub App installation per org. When it is unset this job warns and exits 0 (safe for forks).
+# Skill: subscribe-docs-hub-rebuild (agent-rules).
+
+name: Docs hubs extension-updated dispatch
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        description: Release or tag that triggered the dispatch (logging only)
+        type: string
+        required: false
+        default: ''
+      event_type:
+        description: repository_dispatch event type
+        type: string
+        default: extension-updated
+      ref:
+        description: Hub checkout ref sent in client_payload.ref
+        type: string
+        default: main
+      hubs:
+        description: Space-separated owner/repo list of consumer hubs on the facto-stack v0.5 / Valentus v4 lines
+        type: string
+        default: >-
+          antora-supplemental/docs
+          dev-centr/docs
+          dev-centr/team-docs
+          dlang-supplemental/docs
+          Desktop-Tooling/docs
+          connectome-fs/docs
+          HCI-Nerdz/docs
+          freecli/docs
+          userdata-cloud/docs
+          userdata-cloud/team-docs
+          FoodTruckNerdz/docs
+    secrets:
+      DOCS_DISPATCH_TOKEN:
+        description: Token that can send repository_dispatch to every hub in the list
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Dispatch to consumer hubs
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+          HUBS: ${{ inputs.hubs }}
+          EVENT_TYPE: ${{ inputs.event_type }}
+          HUB_REF: ${{ inputs.ref }}
+          RELEASE: ${{ inputs.release }}
+          SOURCE: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::DOCS_DISPATCH_TOKEN is not set; consumer hubs were NOT notified about ${SOURCE} ${RELEASE}."
+            echo "### Hubs NOT notified: DOCS_DISPATCH_TOKEN is not set" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          failed=0
+          for hub in $HUBS; do
+            if gh api "repos/${hub}/dispatches" \
+              -f "event_type=${EVENT_TYPE}" \
+              -f "client_payload[source]=${SOURCE}" \
+              -f "client_payload[ref]=${HUB_REF}" \
+              -f "client_payload[sha]=${SHA}" \
+              -f "client_payload[release]=${RELEASE}"; then
+              echo "Dispatched ${EVENT_TYPE} -> ${hub}"
+              echo "- ${hub}: dispatched" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::dispatch to ${hub} failed (token scope or access?)"
+              echo "- ${hub}: FAILED" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done
+          exit "$failed"
