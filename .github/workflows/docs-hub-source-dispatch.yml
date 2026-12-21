@@ -1,0 +1,96 @@
+# Reusable: notify one or more aggregated Antora docs hubs when docs/ or design-system specs change.
+# Copy a thin caller into each content-source repo as .github/workflows/notify-docs-hub.yml:
+#
+#   name: Notify docs hub
+#   on:
+#     push:
+#       branches: [main]
+#       paths:
+#         - "docs/**"
+#         - "antora.yml"
+#     workflow_dispatch:
+#   permissions:
+#     contents: read
+#   jobs:
+#     notify:
+#       uses: antora-supplemental/.github/.github/workflows/docs-hub-source-dispatch.yml@main
+#       # Optional: override target hub(s) (space-separated). Defaults to "${owner}/docs".
+#       # with:
+#       #   hubs: "dev-centr/docs dev-centr/team-docs"
+#       secrets:
+#         DOCS_DISPATCH_TOKEN: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+#
+# DOCS_DISPATCH_TOKEN must be able to send repository_dispatch (Contents: write) to every target hub.
+# On GitHub Free, org-level secrets only reach public repos; set a repo-level secret for private repos.
+# When unset, this job warns and exits 0 (safe for forks and pre-secret rollouts).
+# Note: client_payload.ref is the HUB checkout ref (default: main). Source ref is sent as client_payload.source_ref.
+# Skill: subscribe-docs-hub-rebuild (dev-centr/agent-rules).
+
+name: Docs hub source-updated dispatch
+
+on:
+  workflow_call:
+    inputs:
+      hubs:
+        description: Space-separated owner/repo list of target docs hubs (defaults to "<owner>/docs")
+        type: string
+        required: false
+        default: ''
+      ref:
+        description: Hub checkout ref sent in client_payload.ref
+        type: string
+        required: false
+        default: main
+      event_type:
+        description: repository_dispatch event type
+        type: string
+        required: false
+        default: docs-source-updated
+    secrets:
+      DOCS_DISPATCH_TOKEN:
+        description: Token with Contents:write / repository_dispatch permission on every target hub
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch docs-source-updated
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+          HUBS: ${{ inputs.hubs }}
+          OWNER: ${{ github.repository_owner }}
+          HUB_REF: ${{ inputs.ref }}
+          EVENT_TYPE: ${{ inputs.event_type }}
+          SOURCE: ${{ github.repository }}
+          SOURCE_REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          TARGET_HUBS="${HUBS:-${OWNER}/docs}"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::DOCS_DISPATCH_TOKEN is not set; hubs (${TARGET_HUBS}) were NOT notified about ${SOURCE}."
+            echo "### Hubs NOT notified: DOCS_DISPATCH_TOKEN is not set" >> "$GITHUB_STEP_SUMMARY"
+            echo "Target hubs: \`${TARGET_HUBS}\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          failed=0
+          for hub in $TARGET_HUBS; do
+            if gh api "repos/${hub}/dispatches" \
+              -f "event_type=${EVENT_TYPE}" \
+              -f "client_payload[source]=${SOURCE}" \
+              -f "client_payload[ref]=${HUB_REF}" \
+              -f "client_payload[source_ref]=${SOURCE_REF}" \
+              -f "client_payload[sha]=${SHA}"; then
+              echo "Dispatched ${EVENT_TYPE} -> ${hub} (source=${SOURCE}, source_ref=${SOURCE_REF})"
+              echo "- ${hub}: dispatched" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::dispatch to ${hub} failed (token scope or access?)"
+              echo "- ${hub}: FAILED" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done
+          exit "$failed"
